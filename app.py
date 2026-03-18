@@ -1,13 +1,50 @@
-from flask import Flask, render_template, request, redirect, session
+from flask import Flask, render_template, request, redirect, session, url_for, jsonify
 from db import get_db_connection
-from flask import jsonify
 from werkzeug.security import generate_password_hash, check_password_hash
+from flask_mail import Mail, Message
+import random, string
+from datetime import datetime, timedelta
+from dotenv import load_dotenv
+import os
+
+load_dotenv()
 
 app = Flask(__name__)
 app.secret_key = "eventify_secret_key_123"
 
+# Email Configuration (load from environment variables)
+app.config['MAIL_SERVER'] = os.getenv('MAIL_SERVER', 'smtp.gmail.com')
+app.config['MAIL_PORT'] = int(os.getenv('MAIL_PORT', 465))
+app.config['MAIL_USE_SSL'] = os.getenv('MAIL_USE_SSL', 'True') == 'True'
+app.config['MAIL_USERNAME'] = os.getenv('MAIL_USERNAME', '')
+app.config['MAIL_PASSWORD'] = os.getenv('MAIL_PASSWORD', '')
+app.config['MAIL_DEFAULT_SENDER'] = os.getenv('MAIL_DEFAULT_SENDER', 'noreply@eventify.com')
 
-# 1) FIRST PAGE: Role Select
+mail = Mail(app)
+
+# Store OTP temporarily (in production, use Redis or database)
+otp_store = {}
+
+# ==================== UTILITY FUNCTIONS ====================
+def generate_otp():
+    """Generate a 6-digit OTP"""
+    return ''.join(random.choices(string.digits, k=6))
+
+def send_otp_email(email, otp):
+    """Send OTP to email"""
+    try:
+        msg = Message(
+            subject='Eventify - Email Verification OTP',
+            recipients=[email],
+            html=f'<div style="font-family:Arial;background:#f5f5f5;padding:20px"><div style="max-width:500px;margin:0 auto;background:#fff;border-radius:10px;padding:30px;box-shadow:0 2px 10px rgba(0,0,0,0.1)"><h2 style="color:#6366f1;text-align:center">Email Verification</h2><p style="color:#666;font-size:14px">Your OTP is:</p><div style="background:#f0f0f0;border-radius:8px;padding:20px;text-align:center;margin:20px 0"><h1 style="color:#6366f1;letter-spacing:5px;margin:0">{otp}</h1></div><p style="color:#999;font-size:12px">Expires in 10 minutes</p></div></div>'
+        )
+        mail.send(msg)
+        return True
+    except Exception as e:
+        print(f"Error sending email: {e}")
+        return False
+
+# ==================== ROUTES ====================
 @app.route("/")
 def role_select():
     if session.get("admin_logged_in"):
@@ -16,53 +53,171 @@ def role_select():
     if session.get("user_logged_in"):
         return redirect("/events")
 
-    return render_template("role_select.html")
+    return redirect("/user/login")
 
 
-# 2) USER AUTH
+# 2) USER AUTH - NEW FLOW: Email → OTP → Details
+
 @app.route("/user/register", methods=["GET", "POST"])
 def user_register():
+    """Step 1: Email verification"""
     if session.get("user_logged_in"):
         return redirect("/events")
 
     error = ""
     success = ""
+    email = ""
+
+    if request.method == "POST":
+        email = request.form.get("email", "").strip()
+
+        if not email:
+            error = "Email is required."
+        else:
+            # Check if email already exists
+            conn = get_db_connection()
+            cursor = conn.cursor(dictionary=True)
+            cursor.execute("SELECT * FROM users WHERE email = %s", (email,))
+            existing_user = cursor.fetchone()
+            cursor.close()
+            conn.close()
+
+            if existing_user:
+                error = "This email is already registered. Please login instead."
+            else:
+                # Generate OTP and send email
+                otp = generate_otp()
+                exp_time = datetime.now() + timedelta(minutes=10)
+                
+                otp_store[email] = {
+                    'otp': otp,
+                    'expires': exp_time
+                }
+                
+                # Send OTP to email
+                if send_otp_email(email, otp):
+                    session['temp_email'] = email
+                    return redirect(url_for('verify_otp'))
+                else:
+                    error = "Failed to send verification code. Please try again."
+
+    return render_template("user/register_email.html", error=error, success=success, email=email)
+
+
+@app.route("/user/verify-otp", methods=["GET", "POST"])
+def verify_otp():
+    """Step 2: OTP verification"""
+    if session.get("user_logged_in"):
+        return redirect("/events")
+    
+    temp_email = session.get('temp_email')
+    if not temp_email or temp_email not in otp_store:
+        return redirect("/user/register")
+    
+    error = ""
+    
+    if request.method == "POST":
+        otp_entered = request.form.get("otp", "").strip()
+        
+        if not otp_entered:
+            error = "Please enter the OTP."
+        elif temp_email not in otp_store:
+            error = "OTP expired. Please register again."
+            session.pop('temp_email', None)
+        elif datetime.now() > otp_store[temp_email]['expires']:
+            del otp_store[temp_email]
+            session.pop('temp_email', None)
+            error = "OTP expired. Please register again."
+        elif otp_store[temp_email]['otp'] != otp_entered:
+            error = "Invalid OTP. Please try again."
+        else:
+            # OTP is valid, proceed to details form
+            session['pending_email'] = temp_email
+            session.pop('temp_email', None)
+            return redirect(url_for('register_details'))
+    
+    return render_template("user/verify_otp.html", email=temp_email, error=error)
+
+
+@app.route("/user/resend-otp", methods=["POST"])
+def resend_otp():
+    """Resend OTP to email"""
+    temp_email = session.get('temp_email')
+    
+    if not temp_email:
+        return jsonify({'success': False, 'message': 'Session expired. Please register again.'})
+    
+    if temp_email in otp_store:
+        # Generate new OTP
+        otp = generate_otp()
+        exp_time = datetime.now() + timedelta(minutes=10)
+        
+        otp_store[temp_email] = {
+            'otp': otp,
+            'expires': exp_time
+        }
+        
+        # Send OTP to email
+        if send_otp_email(temp_email, otp):
+            return jsonify({'success': True, 'message': 'OTP resent successfully'})
+        else:
+            return jsonify({'success': False, 'message': 'Failed to resend OTP'})
+    
+    return jsonify({'success': False, 'message': 'Email not found in system'})
+
+
+@app.route("/user/register-details", methods=["GET", "POST"])
+def register_details():
+    """Step 3: Collect registration details and create account"""
+    if session.get("user_logged_in"):
+        return redirect("/events")
+    
+    pending_email = session.get('pending_email')
+    if not pending_email:
+        return redirect("/user/register")
+    
+    error = ""
+    success = ""
 
     if request.method == "POST":
         name = request.form.get("name", "").strip()
-        email = request.form.get("email", "").strip()
         password = request.form.get("password", "").strip()
         confirm_password = request.form.get("confirm_password", "").strip()
 
         # Validation
-        if not name or not email or not password or not confirm_password:
+        if not name or not password or not confirm_password:
             error = "All fields are required."
-
         elif password != confirm_password:
             error = "Passwords do not match."
-
+        elif len(password) < 8:
+            error = "Password must be at least 8 characters long."
         else:
+            # Create user account
             hashed_password = generate_password_hash(password)
-
             conn = get_db_connection()
             cursor = conn.cursor(dictionary=True)
-
+            
             try:
                 cursor.execute("""
                     INSERT INTO users (name, email, password)
                     VALUES (%s, %s, %s)
-                """, (name, email, hashed_password))
-
+                """, (name, pending_email, hashed_password))
+                
                 conn.commit()
-                success = "Account created successfully! Now login."
+                cursor.close()
+                conn.close()
+                
+                # Clean up
+                session.pop('pending_email', None)
+                
+                # Redirect to login with success message
+                return redirect(url_for('user_login'))
+            except Exception as e:
+                error = f"Error creating account: {str(e)}"
+                cursor.close()
+                conn.close()
 
-            except Exception:
-                error = "Email already registered."
-
-            cursor.close()
-            conn.close()
-
-    return render_template("user/register.html", error=error, success=success)
+    return render_template("user/register_details.html", email=pending_email, error=error, success=success)
 
 
 
@@ -82,15 +237,15 @@ def user_login():
 
         cursor.execute("""
             SELECT * FROM users
-            WHERE email = %s AND password = %s
-        """, (email, password))
+            WHERE email = %s
+        """, (email,))
 
         user = cursor.fetchone()
 
         cursor.close()
         conn.close()
 
-        if user:
+        if user and check_password_hash(user["password"], password):
             session["user_logged_in"] = True
             session["user_id"] = user["id"]
             session["user_name"] = user["name"]

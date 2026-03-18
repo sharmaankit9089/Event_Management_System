@@ -31,17 +31,11 @@ block content %}
     >
       <option
         value="upcoming"
-        {%
-        if
-        filter_option=""
-        ="upcoming"
-        %}selected{%
-        endif
-        %}
+        {% if filter_option == "upcoming" %}selected{% endif %}
       >
         Upcoming Only
       </option>
-      <option value="all" {% if filter_option="" ="all" %}selected{% endif %}>
+      <option value="all" {% if filter_option == "all" %}selected{% endif %}>
         All Events
       </option>
     </select>
